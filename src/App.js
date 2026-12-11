@@ -153,7 +153,48 @@ const calcVolume = (sets, nameOrEx="") => {
   const name = typeof nameOrEx === "string" ? nameOrEx : (nameOrEx?.name||"");
   const dw = typeof nameOrEx === "object" && nameOrEx?.doubleWeight!==undefined ? nameOrEx.doubleWeight : isHalteres(name);
   const mult = dw ? 2 : 1;
-  return sets.reduce((a,s)=>a+(parseFloat(s.reps)||0)*(parseFloat(s.weight)||0)*mult, 0);
+  return sets.reduce((a,s)=>{
+    const main=(parseFloat(s.reps)||0)*(parseFloat(s.weight)||0);
+    const drops=(s.drops||[]).reduce((b,d)=>b+(parseFloat(d.reps)||0)*(parseFloat(d.weight)||0),0);
+    return a+(main+drops)*mult;
+  }, 0);
+};
+// Groupes (superset / tri-set / circuit) : exercices consécutifs partageant le même ex.group
+const groupInfo = (exs, i) => {
+  const g = exs[i]?.group; if(!g) return null;
+  let start=i; while(start>0 && exs[start-1].group===g) start--;
+  let end=i; while(end<exs.length-1 && exs[end+1].group===g) end++;
+  const size=end-start+1; if(size<2) return null;
+  return { start, end, pos:i-start+1, size, first:i===start, last:i===end,
+    kind: size===2?"Superset":size===3?"Tri-set":"Circuit" };
+};
+const groupLetter = (exs, i) => {
+  const info=groupInfo(exs,i); if(!info) return "";
+  let n=0;
+  for(let k=0;k<info.start;k++){ const gi=groupInfo(exs,k); if(gi&&gi.first) n++; }
+  return String.fromCharCode(65+n);
+};
+const newGroupId = () => "g"+Date.now().toString(36)+Math.floor(Math.random()*1000);
+const linkWithNext = (exs, i) => {
+  if(i<0||i>=exs.length-1) return exs;
+  const a=exs[i], b=exs[i+1];
+  const gid = a.group || b.group || newGroupId();
+  return exs.map((e,k)=>{
+    if(k===i||k===i+1) return {...e,group:gid};
+    if((a.group&&e.group===a.group)||(b.group&&e.group===b.group)) return {...e,group:gid};
+    return e;
+  });
+};
+const unlinkFromNext = (exs, i) => {
+  if(i<0||i>=exs.length-1||!exs[i].group||exs[i].group!==exs[i+1].group) return exs;
+  const g=exs[i].group, ng=newGroupId();
+  const out=exs.map((e,k)=>(e.group===g&&k>i)?{...e,group:ng}:e);
+  return out.map((e,k)=>{
+    if(!e.group) return e;
+    const alone=(k===0||out[k-1].group!==e.group)&&(k===out.length-1||out[k+1].group!==e.group);
+    if(alone){const {group,...rest}=e; return rest;}
+    return e;
+  });
 };
 const calcPR = (sets) => Math.max(0,...sets.map(s=>parseFloat(s.weight)||0));
 const fmtDate  = (d,lang) => new Date(d+"T00:00:00").toLocaleDateString(lang==="en"?"en-US":"fr-FR",{weekday:"long",day:"numeric",month:"long"});
@@ -299,7 +340,7 @@ export default function IronLogPro() {
   const visibleTabs = (settings.tabOrder||ALL_TABS).filter(t=>!(settings.hiddenTabs||[]).includes(t));
   const activeProgram = programs.find(p=>p.active);
   const session = sessions[selectedDate]||{exercises:[],note:"",mood:0,energy:0,closed:false,sessionName:""};
-  const totalVolume = session.exercises.reduce((a,e)=>a+calcVolume(e.sets,e.name),0);
+  const totalVolume = session.exercises.reduce((a,e)=>a+calcVolume(e.sets,e),0);
 
   const filteredLib = library.filter(e=>{
     const mc=filterCat==="Tout"||filterCat==="All"||e.category===filterCat;
@@ -348,7 +389,25 @@ export default function IronLogPro() {
     updateSession({exercises:exs});
   };
 
-  const removeEx = (ei) => updateSession({exercises:session.exercises.filter((_,i)=>i!==ei)});
+  const addDrop = (ei,si) => {
+    const exs=session.exercises.map((e,i)=>i!==ei?e:{...e,sets:e.sets.map((s,j)=>j!==si?s:{...s,drops:[...(s.drops||[]),{reps:"",weight:""}]})});
+    updateSession({exercises:exs});
+  };
+  const updateDrop = (ei,si,di,field,val) => {
+    const exs=session.exercises.map((e,i)=>i!==ei?e:{...e,sets:e.sets.map((s,j)=>j!==si?s:{...s,drops:(s.drops||[]).map((d,k)=>k!==di?d:{...d,[field]:val})})});
+    updateSession({exercises:exs});
+  };
+  const removeDrop = (ei,si,di) => {
+    const exs=session.exercises.map((e,i)=>i!==ei?e:{...e,sets:e.sets.map((s,j)=>j!==si?s:{...s,drops:(s.drops||[]).filter((_,k)=>k!==di)})});
+    updateSession({exercises:exs});
+  };
+  const cleanGroups = (exs) => exs.map((e,k)=>{
+    if(!e.group) return e;
+    const alone=(k===0||exs[k-1].group!==e.group)&&(k===exs.length-1||exs[k+1].group!==e.group);
+    if(alone){const {group,...rest}=e; return rest;}
+    return e;
+  });
+  const removeEx = (ei) => updateSession({exercises:cleanGroups(session.exercises.filter((_,i)=>i!==ei))});
 
   // ── Close session ──
   const handleCloseSession = () => {
@@ -388,7 +447,7 @@ export default function IronLogPro() {
         return {...ex,sets};
       });
     updateSession({
-      exercises:[...session.exercises,...newExs],
+      exercises:cleanGroups([...session.exercises,...newExs]),
       sessionName: session.sessionName||day.name,
       draft: true,
     });
@@ -398,7 +457,7 @@ export default function IronLogPro() {
 
   const duplicateSession = (fromDate) => {
     const src=sessions[fromDate]; if(!src) return;
-    const copied=src.exercises.map(e=>({...e,sets:e.sets.map(s=>({...s,reps:"",weight:"",comment:""}))}));
+    const copied=src.exercises.map(e=>({...e,sets:e.sets.map(s=>({...s,reps:"",weight:"",comment:"",drops:undefined}))}));
     updateSession({exercises:[...session.exercises,...copied]});
     setDuplicateModal(false);
     showToast(T("Session dupliquée !","Session duplicated!"));
@@ -415,7 +474,7 @@ export default function IronLogPro() {
   // ── Global stats ──
   const closedSessions = Object.entries(sessions).filter(([,s])=>s.closed&&s.exercises?.length>0);
   const totalSessions = closedSessions.length;
-  const allVolume = closedSessions.reduce((a,[,s])=>a+s.exercises.reduce((b,e)=>b+calcVolume(e.sets,e.name),0),0);
+  const allVolume = closedSessions.reduce((a,[,s])=>a+s.exercises.reduce((b,e)=>b+calcVolume(e.sets,e),0),0);
 
   // streak
   const getStreak = () => {
@@ -454,14 +513,24 @@ export default function IronLogPro() {
           <td style="padding:5px 8px;font-size:13px;text-align:center">${s.weight||"—"} ${unit}</td>
           <td style="padding:5px 8px;font-size:12px;color:#888;font-style:italic">${s.comment||""}</td>
         </tr>
+        ${(s.drops||[]).map(d=>`
+        <tr style="border-bottom:1px solid #eee">
+          <td style="padding:3px 8px;color:#ea580c;font-size:11px;text-align:right">↳ drop</td>
+          <td style="padding:3px 8px;font-size:12px;text-align:center;color:#555">${d.reps||"—"}</td>
+          <td style="padding:3px 8px;font-size:12px;text-align:center;color:#555">${d.weight||"—"} ${unit}</td>
+          <td></td>
+        </tr>`).join("")}
       `).join("");
-      const vol = calcVolume(ex.sets, ex.name);
+      const gi = groupInfo(ses.exercises, ei);
+      const gTag = gi ? `<span style="font-size:10px;background:#7c3aed22;color:#7c3aed;padding:1px 6px;border-radius:4px;font-weight:700">${gi.kind} ${groupLetter(ses.exercises,ei)}${gi.pos}</span>` : "";
+      const vol = calcVolume(ex.sets, ex);
       const pr = calcPR(ex.sets);
       return `
         <div style="margin-bottom:18px;break-inside:avoid">
           <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
             <span style="background:#2563eb;color:#fff;border-radius:50%;width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:800;flex-shrink:0">${ei+1}</span>
             <strong style="font-size:14px">${ex.name}</strong>
+            ${gTag}
             ${isHalteres(ex.name)?'<span style="font-size:10px;background:#ea580c22;color:#ea580c;padding:1px 6px;border-radius:4px;font-weight:700">×2</span>':""}
             <span style="font-size:10px;background:#2563eb22;color:#2563eb;padding:1px 6px;border-radius:4px;font-weight:700;text-transform:uppercase">${ex.category}</span>
           </div>
@@ -514,7 +583,7 @@ export default function IronLogPro() {
       <div style="font-size:10px;color:#888;font-weight:700;text-transform:uppercase;margin-top:2px">${T("Séries","Sets")}</div>
     </div>
     <div style="background:#f5f5f0;border-radius:10px;padding:12px;text-align:center">
-      <div style="font-size:20px;font-weight:800">${(ses.exercises?.reduce((a,e)=>a+calcVolume(e.sets,e.name),0)||0).toLocaleString("fr-FR")} ${unit}</div>
+      <div style="font-size:20px;font-weight:800">${(ses.exercises?.reduce((a,e)=>a+calcVolume(e.sets,e),0)||0).toLocaleString("fr-FR")} ${unit}</div>
       <div style="font-size:10px;color:#888;font-weight:700;text-transform:uppercase;margin-top:2px">Volume</div>
     </div>
   </div>
@@ -833,7 +902,7 @@ export default function IronLogPro() {
                       <div style={{fontSize:12,color:C.muted,marginBottom:10,textTransform:"capitalize"}}>
                         {fmtDate(selectedDate,lang)}
                         {session.exercises?.length>0&&(
-                          <span> · {session.exercises.length} {T("exo","ex")} · {session.exercises.reduce((a,e)=>a+e.sets.length,0)} {T("séries","sets")} · {session.exercises.reduce((a,e)=>a+calcVolume(e.sets,e.name),0).toLocaleString("fr-FR")} {unit}{session.duration?` · ${session.duration}`:""}</span>
+                          <span> · {session.exercises.length} {T("exo","ex")} · {session.exercises.reduce((a,e)=>a+e.sets.length,0)} {T("séries","sets")} · {session.exercises.reduce((a,e)=>a+calcVolume(e.sets,e),0).toLocaleString("fr-FR")} {unit}{session.duration?` · ${session.duration}`:""}</span>
                         )}
                       </div>
                       {sessionDone&&(
@@ -1031,22 +1100,28 @@ export default function IronLogPro() {
 
             return session.exercises.map((ex,ei)=>{
               const pr=calcPR(ex.sets);
-              const vol=calcVolume(ex.sets,ex.name);
+              const vol=calcVolume(ex.sets,ex);
               const isDb=ex.doubleWeight!==undefined?ex.doubleWeight:isHalteres(ex.name);
               const exKey=ex.id+"-"+ei;
               const collapsed=collapsedExercises[exKey]||false;
               const setCollapsed=(val)=>setCollapsedExercises(prev=>({...prev,[exKey]:val}));
               const isDragging=dragIdx===ei;
               const isDragOver=dragOverIdx===ei&&dragIdx!==ei;
+              const gi=groupInfo(session.exercises,ei);
+              const gLabel=gi?`${groupLetter(session.exercises,ei)}${gi.pos}`:"";
+              const nextGrouped=gi&&!gi.last;
+              const canLink=ei<session.exercises.length-1&&!session.closed;
               return (
-                <div key={ei}
+                <div key={ei} style={{marginBottom:nextGrouped?0:undefined}}>
+                <div
                   ref={el=>cardRefs.current[ei]=el}
                   draggable
                   onDragStart={()=>handleDragStart(ei)}
                   onDragEnter={()=>handleDragEnter(ei)}
                   onDragEnd={handleDragEnd}
                   onDragOver={e=>e.preventDefault()}
-                  style={{...card,opacity:isDragging?0.4:1,transform:isDragOver?"translateY(-3px)":"none",borderColor:isDragOver?C.blue:C.border,transition:"transform 0.15s,border-color 0.15s,opacity 0.15s",cursor:"default"}}>
+                  style={{...card,opacity:isDragging?0.4:1,transform:isDragOver?"translateY(-3px)":"none",borderColor:isDragOver?C.blue:C.border,transition:"transform 0.15s,border-color 0.15s,opacity 0.15s",cursor:"default",borderLeft:gi?`4px solid #7c3aed`:undefined,marginBottom:nextGrouped?2:undefined,borderBottomLeftRadius:nextGrouped?0:undefined,borderBottomRightRadius:nextGrouped?0:undefined}}>
+                  {gi&&gi.first&&(<div style={{padding:"4px 16px",background:"#7c3aed18",color:"#7c3aed",fontSize:10,fontWeight:800,letterSpacing:1,textTransform:"uppercase"}}>{gi.kind} · {gi.size} {T("exercices enchaînés","exercises in a row")}</div>)}
                   <div style={{padding:"12px 16px",borderBottom:collapsed?`none`:`1px solid ${C.border}`,display:"flex",alignItems:"center",gap:8}}>
                     <div onTouchStart={e=>handleTouchStart(e,ei)} onTouchMove={handleTouchMove} onTouchEnd={handleTouchEnd}
                       style={{display:"flex",flexDirection:"column",alignItems:"center",gap:3,flexShrink:0,cursor:"grab",padding:"4px 6px",touchAction:"none"}}>
@@ -1056,7 +1131,7 @@ export default function IronLogPro() {
                           <div style={{width:3,height:3,borderRadius:"50%",background:C.muted}}/>
                         </div>
                       ))}
-                      <div style={{width:18,height:18,borderRadius:"50%",background:C.blue+"18",display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,fontWeight:800,color:C.blue,marginTop:3}}>{ei+1}</div>
+                      <div style={{width:18,height:18,borderRadius:"50%",background:C.blue+"18",display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,fontWeight:800,color:C.blue,marginTop:3}}>{gLabel||ei+1}</div>
                     </div>
                     <div style={{flex:1,minWidth:0}} onClick={()=>setCollapsed(!collapsed)}>
                       <div style={{display:"flex",alignItems:"center",gap:6}}>
@@ -1097,6 +1172,15 @@ export default function IronLogPro() {
                           <button onClick={()=>removeSet(ei,si)} style={{background:"none",border:"none",color:isDark?"#444":"#ccc",cursor:"pointer",fontSize:18,textAlign:"center"}}>×</button>
                         </div>
                         <input type="text" placeholder={T("Commentaire série (optionnel)","Set comment (optional)")} value={set.comment||""} onChange={e=>updateSet(ei,si,"comment",e.target.value)} style={{...inp,fontSize:12,padding:"6px 10px",textAlign:"left",color:C.muted,borderColor:set.comment?C.border:`${C.border}88`}}/>
+                        {(set.drops||[]).map((dr,di)=>(
+                          <div key={di} style={{display:"grid",gridTemplateColumns:"28px 1fr 1fr 32px",gap:6,alignItems:"center",marginTop:4}}>
+                            <div style={{textAlign:"center",fontSize:10,fontWeight:800,color:C.orange}}>↳D{di+1}</div>
+                            <input type="number" placeholder="Reps" value={dr.reps} onChange={e=>updateDrop(ei,si,di,"reps",e.target.value)} style={{...inp,borderColor:C.orange+"66"}}/>
+                            <input type="number" placeholder={unit} value={dr.weight} onChange={e=>updateDrop(ei,si,di,"weight",e.target.value)} style={{...inp,borderColor:C.orange+"66"}}/>
+                            <button onClick={()=>removeDrop(ei,si,di)} style={{background:"none",border:"none",color:isDark?"#444":"#ccc",cursor:"pointer",fontSize:18,textAlign:"center"}}>×</button>
+                          </div>
+                        ))}
+                        <button onClick={()=>addDrop(ei,si)} style={{marginTop:4,marginLeft:34,padding:"3px 10px",background:"none",border:`1px dashed ${C.orange}88`,borderRadius:6,color:C.orange,cursor:"pointer",fontSize:11,fontFamily:"inherit",fontWeight:700}}>+ Drop</button>
                       </div>
                     );
                   })}
@@ -1112,7 +1196,16 @@ export default function IronLogPro() {
                   )}
                 </div>
                 )}
-              </div>
+                </div>
+                {canLink&&(
+                  <div style={{display:"flex",justifyContent:"center",margin:nextGrouped?"0 0 2px":"-4px 0 6px"}}>
+                    <button onClick={()=>updateSession({exercises:nextGrouped?unlinkFromNext(session.exercises,ei):linkWithNext(session.exercises,ei)})}
+                      style={{padding:"3px 12px",background:nextGrouped?"#7c3aed":"none",border:`1px dashed #7c3aed`,borderRadius:10,color:nextGrouped?"#fff":"#7c3aed",cursor:"pointer",fontSize:11,fontFamily:"inherit",fontWeight:700}}>
+                      {nextGrouped?`🔗 ${T("Délier","Unlink")}`:`🔗 ${T("Lier","Link")}`}
+                    </button>
+                  </div>
+                )}
+                </div>
             );
           });})()}
 
@@ -1221,11 +1314,12 @@ export default function IronLogPro() {
                 <div style={{padding:"10px 16px"}}>
                   {day.exercises.map((ex,ei)=>{
                     const sets=ex.targetSets||[];
+                    const fgi=groupInfo(day.exercises,ei);
                     return (
-                      <div key={ei} style={{display:"flex",gap:10,marginBottom:10,paddingBottom:10,borderBottom:ei<day.exercises.length-1?`1px solid ${C.border}`:"none"}}>
-                        <div style={{width:22,height:22,borderRadius:"50%",background:C.blue+"18",display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,fontWeight:800,color:C.blue,flexShrink:0,marginTop:2}}>{ei+1}</div>
+                      <div key={ei} style={{display:"flex",gap:10,marginBottom:10,paddingBottom:10,borderBottom:ei<day.exercises.length-1?`1px solid ${C.border}`:"none",borderLeft:fgi?"3px solid #7c3aed":"none",paddingLeft:fgi?8:0}}>
+                        <div style={{minWidth:22,height:22,borderRadius:11,background:(fgi?"#7c3aed":C.blue)+"18",display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,fontWeight:800,color:fgi?"#7c3aed":C.blue,flexShrink:0,marginTop:2,padding:"0 4px"}}>{fgi?`${groupLetter(day.exercises,ei)}${fgi.pos}`:ei+1}</div>
                         <div style={{flex:1}}>
-                          <div style={{fontWeight:700,fontSize:13,marginBottom:3}}>{ex.name}</div>
+                          <div style={{fontWeight:700,fontSize:13,marginBottom:3}}>{ex.name}{fgi&&fgi.first&&<span style={{marginLeft:6,fontSize:9,fontWeight:800,color:"#7c3aed",textTransform:"uppercase"}}>{fgi.kind}</span>}</div>
                           {sets.length>0?(
                             <div style={{display:"flex",flexDirection:"column",gap:2}}>
                               {sets.map((s,si)=>(
@@ -1268,20 +1362,25 @@ export default function IronLogPro() {
               savePrograms(programs.map((p,i)=>i!==editingDay.progIdx?p:{...p,days:p.days.map((d,j)=>j!==editingDay.dayIdx?d:{...d,exercises:d.exercises.map((e,k)=>k!==ei?e:newEx)})}));
             };
             const sets=ex.targetSets||[{reps:"8-10"}];
+            const setDayExs=(arr)=>savePrograms(programs.map((p,i)=>i!==editingDay.progIdx?p:{...p,days:p.days.map((d,j)=>j!==editingDay.dayIdx?d:{...d,exercises:arr})}));
+            const dgi=groupInfo(exList,ei);
+            const dNextGrouped=dgi&&!dgi.last;
             return (
-            <div key={ei} style={{background:C.sub,borderRadius:10,marginBottom:8,border:`1px solid ${C.border}`,overflow:"hidden"}}>
+            <div key={ei}>
+            <div style={{background:C.sub,borderRadius:10,marginBottom:dNextGrouped?2:8,border:`1px solid ${C.border}`,borderLeft:dgi?"4px solid #7c3aed":`1px solid ${C.border}`,overflow:"hidden"}}>
+              {dgi&&dgi.first&&(<div style={{padding:"3px 12px",background:"#7c3aed18",color:"#7c3aed",fontSize:10,fontWeight:800,letterSpacing:1,textTransform:"uppercase"}}>{dgi.kind} · {dgi.size}</div>)}
               {/* Header */}
               <div style={{display:"flex",alignItems:"center",gap:8,padding:"10px 12px",borderBottom:`1px solid ${C.border}`}}>
                 <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:1,flexShrink:0}}>
                   <button onClick={()=>moveDayEx(-1)} disabled={ei===0} style={{background:"none",border:"none",color:ei===0?C.border:C.muted,cursor:ei===0?"default":"pointer",fontSize:11,padding:0,lineHeight:1}}>▲</button>
-                  <div style={{width:20,height:20,borderRadius:"50%",background:C.blue+"18",display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,fontWeight:800,color:C.blue}}>{ei+1}</div>
+                  <div style={{width:20,height:20,borderRadius:"50%",background:C.blue+"18",display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,fontWeight:800,color:dgi?"#7c3aed":C.blue}}>{dgi?`${groupLetter(exList,ei)}${dgi.pos}`:ei+1}</div>
                   <button onClick={()=>moveDayEx(1)} disabled={ei===exList.length-1} style={{background:"none",border:"none",color:ei===exList.length-1?C.border:C.muted,cursor:ei===exList.length-1?"default":"pointer",fontSize:11,padding:0,lineHeight:1}}>▼</button>
                 </div>
                 <div style={{flex:1}}>
                   <div style={{fontWeight:600,fontSize:13}}>{ex.name}</div>
                   <div style={{display:"flex",gap:5,marginTop:3}}><span style={tag(TYPE_COLORS[ex.type]||C.blue)}>{TL[ex.type]}</span><span style={tag("#888")}>{ex.category}</span></div>
                 </div>
-                <button onClick={()=>savePrograms(programs.map((p,i)=>i!==editingDay.progIdx?p:{...p,days:p.days.map((d,j)=>j!==editingDay.dayIdx?d:{...d,exercises:d.exercises.filter((_,k)=>k!==ei)})}))} style={{background:"none",border:"none",color:isDark?"#444":"#ccc",fontSize:20,cursor:"pointer"}}>×</button>
+                <button onClick={()=>savePrograms(programs.map((p,i)=>i!==editingDay.progIdx?p:{...p,days:p.days.map((d,j)=>j!==editingDay.dayIdx?d:{...d,exercises:cleanGroups(d.exercises.filter((_,k)=>k!==ei))})}))} style={{background:"none",border:"none",color:isDark?"#444":"#ccc",fontSize:20,cursor:"pointer"}}>×</button>
               </div>
               {/* Sets targets */}
               <div style={{padding:"8px 12px"}}>
@@ -1305,6 +1404,15 @@ export default function IronLogPro() {
                   + {T("Ajouter une série","Add a set")}
                 </button>
               </div>
+            </div>
+            {ei<exList.length-1&&(
+              <div style={{display:"flex",justifyContent:"center",margin:dNextGrouped?"0 0 2px":"-3px 0 6px"}}>
+                <button onClick={()=>setDayExs(dNextGrouped?unlinkFromNext(exList,ei):linkWithNext(exList,ei))}
+                  style={{padding:"3px 12px",background:dNextGrouped?"#7c3aed":"none",border:"1px dashed #7c3aed",borderRadius:10,color:dNextGrouped?"#fff":"#7c3aed",cursor:"pointer",fontSize:11,fontFamily:"inherit",fontWeight:700}}>
+                  {dNextGrouped?`🔗 ${T("Délier","Unlink")}`:`🔗 ${T("Lier","Link")}`}
+                </button>
+              </div>
+            )}
             </div>
             );
           })}
@@ -1337,7 +1445,7 @@ export default function IronLogPro() {
         <div style={{padding:"14px 16px"}}>
           {Object.keys(sessions).filter(d=>sessions[d].exercises?.length>0).length===0&&<div style={{textAlign:"center",padding:48,color:C.muted}}>{T("Aucune session enregistrée","No sessions recorded")}</div>}
           {Object.keys(sessions).filter(d=>sessions[d].exercises?.length>0).sort((a,b)=>a>b?-1:1).map(d=>{
-            const ses=sessions[d]; const vol=ses.exercises?.reduce((a,e)=>a+calcVolume(e.sets,e.name),0)||0; const moodOpt=MOOD_OPTIONS.find(m=>m.v===ses.mood);
+            const ses=sessions[d]; const vol=ses.exercises?.reduce((a,e)=>a+calcVolume(e.sets,e),0)||0; const moodOpt=MOOD_OPTIONS.find(m=>m.v===ses.mood);
             return (
               <div key={d} style={{...card,cursor:"pointer"}} onClick={()=>{setSelectedDate(d);setView("session");}}>
                 <div style={{padding:"13px 16px",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
@@ -1693,7 +1801,7 @@ export default function IronLogPro() {
                 <div>
                   <div style={{fontWeight:700,fontSize:15}}>{ses.sessionName||T("Séance","Session")}</div>
                   <div style={{fontSize:12,color:C.muted,marginTop:2,textTransform:"capitalize"}}>{fmtDate(date,lang)}{ses.duration?` · ${ses.duration}`:""}</div>
-                  <div style={{fontSize:12,color:C.muted,marginTop:1}}>{ses.exercises?.length} {T("exercice(s)","exercise(s)")} · {ses.exercises?.reduce((a,e)=>a+calcVolume(e.sets,e.name),0).toLocaleString("fr-FR")} {unit}</div>
+                  <div style={{fontSize:12,color:C.muted,marginTop:1}}>{ses.exercises?.length} {T("exercice(s)","exercise(s)")} · {ses.exercises?.reduce((a,e)=>a+calcVolume(e.sets,e),0).toLocaleString("fr-FR")} {unit}</div>
                 </div>
                 <div style={{color:C.blue,fontSize:20}}>↓</div>
               </div>
